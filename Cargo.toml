@@ -2,6 +2,14 @@
 name = "portable-gemm"
 version = "1.0.0"
 edition = "2024"
+authors = ["ronakgh {ronakgh97@gmail.com}"]
+description = "Portable SGEMM implementation for GPUs"
+license = "MIT"
+repository = ""
+readme = ""
+categories = []
+keywords = []
+
 
 [dependencies]
 cubecl = { git = "https://github.com/tracel-ai/cubecl", features = ["wgpu"] }
