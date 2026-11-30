@@ -1,6 +1,24 @@
 use portable_gemm::{TileConfig, gemm};
 use rand::{RngExt, rng};
 
+// pub struct Gemm {
+//     client: Client,
+//     handle_a: Handle,
+//     handle_b: Handle,
+//     handle_c: Handle,
+//     a_len: usize, b_len: usize, c_len: usize,
+//     m: usize, n: usize, k: usize,
+//     lda: usize, ldb: usize, ldc: usize,
+//     trans_a: bool, trans_b: bool,
+// }
+//
+// impl Gemm {
+//     pub fn new(m, n, k, lda, ldb, ldc, trans_a, trans_b, tile: &TileConfig) -> Result<Self>;
+//     pub fn upload(&mut self, a: &[f32], b: &[f32], c: &[f32]) -> Result<()>;  // or separate setters
+//     pub fn launch(&self, alpha: f32, beta: f32) -> Result<()>;               // kernel only
+//     pub fn readback(&self, c: &mut [f32]) -> Result<()>;
+// }
+
 #[inline]
 #[allow(unused)]
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +147,7 @@ fn gemm_checker(
 }
 
 #[test]
-fn test_correctness() {
+fn numerical_correctness() {
     const M: usize = 1024;
     const N: usize = 1024;
     const K: usize = 1024;
@@ -137,9 +155,9 @@ fn test_correctness() {
 
     let a: Vec<f32> = (0..M * K).map(|_| rng.random_range(0.0..1.0)).collect();
     let b: Vec<f32> = (0..K * N).map(|_| rng.random_range(0.0..1.0)).collect();
-    let mut c: Vec<f32> = vec![0.0; M * N];
+    let mut c: Vec<f32> = (0..M * N).map(|_| rng.random_range(0.0..1.0)).collect();
 
-    let tolerance_checker = |c1: &[f32], c2: &[f32]| {
+    let diff_tolerance = |c1: &[f32], c2: &[f32]| {
         for (i, (v1, v2)) in c1.iter().zip(c2.iter()).enumerate() {
             let diff = (v1 - v2).abs();
             assert!(
@@ -155,26 +173,34 @@ fn test_correctness() {
 
     let tile_config = TileConfig::default();
 
-    gemm_checker(M, N, K, 1.0, &a, K, &b, N, 2.0, &mut c, N, false, false);
-    let c1 = c.clone();
-    c.fill(0.0);
-    gemm(
-        M,
-        N,
-        K,
-        1.0,
-        &a,
-        K,
-        &b,
-        N,
-        2.0,
-        &mut c,
-        N,
-        false,
-        false,
-        &tile_config,
-    )
-    .unwrap();
-    let c2 = c.clone();
-    tolerance_checker(&c1, &c2);
+    let mut test_cases = |ta: bool, tb: bool| {
+        let mut c1 = c.clone();
+        let mut c2 = c.clone();
+        gemm_checker(M, N, K, 1.0, &a, K, &b, N, 2.0, &mut c1, N, ta, tb);
+        c.fill(1.0);
+        gemm(
+            M,
+            N,
+            K,
+            1.0,
+            &a,
+            K,
+            &b,
+            N,
+            2.0,
+            &mut c2,
+            N,
+            ta,
+            tb,
+            &tile_config,
+        )
+        .unwrap();
+        diff_tolerance(&c1, &c2);
+        c.fill(1.0);
+    };
+
+    test_cases(false, false);
+    test_cases(true, false);
+    test_cases(false, true);
+    test_cases(true, true);
 }

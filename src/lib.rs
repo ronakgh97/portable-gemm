@@ -1,8 +1,9 @@
 use anyhow::Result;
 use cubecl::Device;
 use cubecl::prelude::*;
+use std::sync::LazyLock;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TileConfig {
     pub block_m: u32,
     pub block_n: u32,
@@ -16,7 +17,7 @@ impl Default for TileConfig {
         Self {
             block_m: 128,
             block_n: 128,
-            block_k: 8,
+            block_k: 32,
             thread_m: 8,
             thread_n: 8,
         }
@@ -28,6 +29,9 @@ impl TileConfig {
         todo!()
     }
 }
+
+static WGPU_BACKEND: LazyLock<Device> =
+    LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -113,7 +117,7 @@ pub fn gemm(
     }
 
     // init wgpu backend
-    let device = Device::wgpu(Default::default())?;
+    let device = WGPU_BACKEND.dynamic_cast();
 
     // C = beta * C  (beta == 0 overwrites, so NaN/Inf already in C do not leak through)
     if beta == 0.0 {
