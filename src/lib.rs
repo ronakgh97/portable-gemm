@@ -164,7 +164,10 @@ fn scal(
     }
 
     let client = device.client();
-    let handle = client.create_from_slice(f32::as_bytes(x));
+
+    // scale the logical elements (cols - 1) * ldc + rows, padding is untouched
+    let x_len = (n - 1) * ldc + m;
+    let handle = client.create_from_slice(f32::as_bytes(&x[..x_len]));
 
     let grid_y = (m as u32).div_ceil(tile_config.block_m);
     let grid_x = (n as u32).div_ceil(tile_config.block_n);
@@ -183,7 +186,7 @@ fn scal(
             alpha,
             tile_config.thread_m,
             tile_config.thread_n,
-            BufferArg::from_raw_parts(handle.clone(), x.len()),
+            BufferArg::from_raw_parts(handle.clone(), x_len),
         );
     }
 
@@ -206,12 +209,13 @@ fn scal(
             }
         }
     }
-    x.copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle)));
+    x[..x_len].copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle)));
 
     Ok(())
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn gemm_impl(
     m: usize,
     n: usize,
@@ -447,7 +451,7 @@ fn gemm_impl(
                 let col = block_col + tile_x * thread_n + j;
                 if r < m && col < n {
                     let idx = (r + col * ldc) as usize;
-                    c[idx] = alpha * acc[(i * thread_n + j) as usize] + c[idx];
+                    c[idx] += alpha * acc[(i * thread_n + j) as usize];
                 }
             }
         }

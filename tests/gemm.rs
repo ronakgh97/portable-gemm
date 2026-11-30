@@ -70,34 +70,35 @@ fn gemm_checker(
             for p in 0..k {
                 let mut av = [0.0f32; MR];
                 let mut bv = [0.0f32; NR];
-                for r in 0..rows {
+                for (r, av) in av.iter_mut().enumerate().take(rows) {
                     let ai = if TA {
                         p + (i + r) * lda
                     } else {
                         i + r + p * lda
                     };
 
-                    av[r] = a[ai];
+                    *av = a[ai];
                 }
-                for col in 0..cols {
+                for (col, bv) in bv.iter_mut().enumerate().take(cols) {
                     let bi = if TB {
                         j + col + p * ldb
                     } else {
                         p + (j + col) * ldb
                     };
 
-                    bv[col] = b[bi];
+                    *bv = b[bi];
                 }
-                for col in 0..cols {
+                for (col, acc_col) in acc.iter_mut().enumerate().take(cols) {
                     for r in 0..rows {
-                        acc[col][r] = av[r].mul_add(bv[col], acc[col][r]);
+                        acc_col[r] = av[r].mul_add(bv[col], acc_col[r]);
                     }
                 }
             }
-            for col in 0..cols {
+
+            for (col, acc_col) in acc.iter().enumerate().take(cols) {
                 let cbase = (j + col) * ldc + i;
                 for r in 0..rows {
-                    c[cbase + r] = alpha.mul_add(acc[col][r], c[cbase + r]);
+                    c[cbase + r] = alpha.mul_add(acc_col[r], c[cbase + r]);
                 }
             }
         }
@@ -156,6 +157,7 @@ fn test_correctness() {
 
     gemm_checker(M, N, K, 1.0, &a, K, &b, N, 2.0, &mut c, N, false, false);
     let c1 = c.clone();
+    c.fill(0.0);
     gemm(
         M,
         N,
