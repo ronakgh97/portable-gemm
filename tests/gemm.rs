@@ -1,7 +1,10 @@
+use portable_gemm::{TileConfig, gemm};
+use rand::{RngExt, rng};
+
 #[inline]
 #[allow(unused)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_fallback(
+fn gemm_checker(
     m: usize,
     n: usize,
     k: usize,
@@ -16,11 +19,19 @@ fn gemm_fallback(
     ta: bool,
     tb: bool,
 ) {
-    if m == 0 || n == 0 || k == 0 {
-        return;
+    if beta == 0.0 {
+        for j in 0..n {
+            c[j * ldc..j * ldc + m].fill(0.0);
+        }
+    } else if beta != 1.0 {
+        for j in 0..n {
+            for i in 0..m {
+                c[j * ldc + i] *= beta;
+            }
+        }
     }
 
-    #[inline(always)]
+    #[inline]
     fn gemm_blocked<const TA: bool, const TB: bool>(
         m: usize,
         n: usize,
@@ -39,7 +50,7 @@ fn gemm_fallback(
         const MR: usize = 4;
         const NR: usize = 4;
 
-        #[inline(always)]
+        #[inline]
         fn micro_kernel_4x4<const TA: bool, const TB: bool>(
             k: usize,
             alpha: f32,
@@ -114,4 +125,54 @@ fn gemm_fallback(
         (true, false) => gemm_blocked::<true, false>(m, n, k, alpha, a, lda, b, ldb, c, ldc),
         (true, true) => gemm_blocked::<true, true>(m, n, k, alpha, a, lda, b, ldb, c, ldc),
     }
+}
+
+#[test]
+fn test_correctness() {
+    const M: usize = 1024;
+    const N: usize = 1024;
+    const K: usize = 1024;
+    let mut rng = rng();
+
+    let a: Vec<f32> = (0..M * K).map(|_| rng.random_range(0.0..1.0)).collect();
+    let b: Vec<f32> = (0..K * N).map(|_| rng.random_range(0.0..1.0)).collect();
+    let mut c: Vec<f32> = vec![0.0; M * N];
+
+    let tolerance_checker = |c1: &[f32], c2: &[f32]| {
+        for (i, (v1, v2)) in c1.iter().zip(c2.iter()).enumerate() {
+            let diff = (v1 - v2).abs();
+            assert!(
+                diff <= 1e-4,
+                "mismatch at index {}: {} vs {}, diff = {}",
+                i,
+                v1,
+                v2,
+                diff
+            );
+        }
+    };
+
+    let tile_config = TileConfig::default();
+
+    gemm_checker(M, N, K, 1.0, &a, K, &b, N, 2.0, &mut c, N, false, false);
+    let c1 = c.clone();
+    gemm(
+        M,
+        N,
+        K,
+        1.0,
+        &a,
+        K,
+        &b,
+        N,
+        2.0,
+        &mut c,
+        N,
+        false,
+        false,
+        &tile_config,
+    )
+    .unwrap();
+    let c2 = c.clone();
+    tolerance_checker(&c1, &c2);
 }

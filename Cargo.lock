@@ -3050,6 +3050,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "cubecl",
+ "rand 0.10.4",
 ]
 
 [[package]]
