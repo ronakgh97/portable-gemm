@@ -1,6 +1,8 @@
 use anyhow::Result;
 use cubecl::Device;
+use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
+use cubecl::server::Handle;
 use std::sync::LazyLock;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,221 @@ impl TileConfig {
 
 static WGPU_BACKEND: LazyLock<Device> =
     LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
+
+pub struct Gemm {
+    client: Client,
+    handle_a: Handle,
+    handle_b: Handle,
+    handle_c: Handle,
+    a_len: usize,
+    b_len: usize,
+    c_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    lda: usize,
+    ldb: usize,
+    ldc: usize,
+    trans_a: bool,
+    trans_b: bool,
+    tile_config: TileConfig,
+}
+
+impl Gemm {
+    pub fn new(
+        m: usize,
+        n: usize,
+        k: usize,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        is_trans_a: bool,
+        is_trans_b: bool,
+        tile_config: &TileConfig,
+    ) -> Result<Self> {
+        if m == 0 || n == 0 {
+            panic!("m and n must be non-zero");
+        }
+
+        // dimensions of A and B as "stored"
+        let a_rows = if is_trans_a { k } else { m };
+        let a_cols = if is_trans_a { m } else { k };
+        let b_rows = if is_trans_b { n } else { k };
+        let b_cols = if is_trans_b { k } else { n };
+
+        // required slice length for a column-major rows x cols matrix with leading dim ld
+        let need = |rows: usize, cols: usize, ld: usize| {
+            if rows == 0 || cols == 0 {
+                0
+            } else {
+                (cols - 1) * ld + rows
+            }
+        };
+
+        if lda == 0 || lda < a_rows {
+            panic!("lda must be >= rows of stored A and non-zero");
+        }
+        if ldb == 0 || ldb < b_rows {
+            panic!("ldb must be >= rows of stored B and non-zero");
+        }
+        if ldc == 0 || ldc < m {
+            panic!("ldc must be >= rows of C and non-zero");
+        }
+
+        let excepted_alen = need(a_rows, a_cols, lda);
+        let excepted_blen = need(b_rows, b_cols, ldb);
+        let excepted_clen = need(m, n, ldc);
+
+        let client = WGPU_BACKEND.client();
+
+        let handle_a = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_alen]));
+        let handle_b = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_blen]));
+        let handle_c = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_clen]));
+
+        Ok(Self {
+            client,
+            handle_a,
+            handle_b,
+            handle_c,
+            a_len: excepted_alen,
+            b_len: excepted_blen,
+            c_len: excepted_clen,
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            trans_a: is_trans_a,
+            trans_b: is_trans_b,
+            tile_config: tile_config.clone(),
+        })
+    }
+
+    pub fn upload_a(&mut self, a: &[f32]) -> Result<()> {
+        if a.len() < self.a_len {
+            panic!(
+                "matrix A buffer too small, excepted {} but got {}",
+                self.a_len,
+                a.len()
+            );
+        }
+
+        let a = a[..self.a_len].to_vec();
+        self.client.write(&self.handle_a, Bytes::from_elems(a));
+        Ok(())
+    }
+    pub fn upload_b(&mut self, b: &[f32]) -> Result<()> {
+        if b.len() < self.b_len {
+            panic!(
+                "matrix B buffer too small, excepted {} but got {}",
+                self.b_len,
+                b.len()
+            );
+        }
+
+        let b = b[..self.b_len].to_vec();
+        self.client.write(&self.handle_b, Bytes::from_elems(b));
+        Ok(())
+    }
+    pub fn upload_c(&mut self, c: &[f32]) -> Result<()> {
+        if c.len() < self.c_len {
+            panic!(
+                "matrix C buffer too small, excepted {} but got {}",
+                self.c_len,
+                c.len()
+            );
+        }
+
+        let c = c[..self.c_len].to_vec();
+        self.client.write(&self.handle_c, Bytes::from_elems(c));
+        Ok(())
+    }
+
+    pub fn launch(&self, alpha: f32, beta: f32) -> Result<()> {
+        // required slice length for each matrix, as stored (column-major, leading dims ld)
+        // A stored: m x k (N) or k x m (T)
+        // B stored: k x n (N) or n x k (T)
+        let a_len = if self.trans_a {
+            (self.m - 1) * self.lda + self.k
+        } else {
+            (self.k - 1) * self.lda + self.m
+        };
+        let b_len = if self.trans_b {
+            (self.k - 1) * self.ldb + self.n
+        } else {
+            (self.n - 1) * self.ldb + self.k
+        };
+        // scale the logical elements (cols - 1) * ldc + rows, padding is untouched
+        let c_len = (self.n - 1) * self.ldc + self.m;
+
+        let grid_y = (self.m as u32).div_ceil(self.tile_config.block_m);
+        let grid_x = (self.n as u32).div_ceil(self.tile_config.block_n);
+
+        let threads_y = self.tile_config.block_m / self.tile_config.thread_m;
+        let threads_x = self.tile_config.block_n / self.tile_config.thread_n;
+
+        unsafe {
+            scal_kernel::launch_unchecked(
+                &self.client,
+                CubeCount::Static(grid_x, grid_y, 1),
+                CubeDim::new_2d(threads_x, threads_y),
+                self.m as u32,
+                self.n as u32,
+                self.ldc as u32,
+                beta,
+                self.tile_config.thread_m,
+                self.tile_config.thread_n,
+                BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
+            );
+        }
+
+        if self.k == 0 || alpha == 0.0 {
+            return Ok(());
+        }
+
+        unsafe {
+            gemm_kernel::launch_unchecked(
+                &self.client,
+                CubeCount::Static(grid_x, grid_y, 1),
+                CubeDim::new_2d(threads_x, threads_y),
+                self.m as u32,
+                self.n as u32,
+                self.k as u32,
+                self.lda as u32,
+                self.ldb as u32,
+                self.ldc as u32,
+                alpha,
+                self.tile_config.block_m,
+                self.tile_config.block_n,
+                self.tile_config.block_k,
+                self.tile_config.thread_m,
+                self.tile_config.thread_n,
+                self.trans_a,
+                self.trans_b,
+                BufferArg::from_raw_parts(self.handle_a.clone(), a_len),
+                BufferArg::from_raw_parts(self.handle_b.clone(), b_len),
+                BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
+            );
+        }
+
+        Ok(())
+    }
+    pub fn download(&self, c: &mut [f32]) -> Result<()> {
+        if c.len() < self.c_len {
+            panic!(
+                "matrix C buffer too small, excepted {} but got {}",
+                self.c_len,
+                c.len()
+            );
+        }
+
+        let c_bytes = self.client.read_one_unchecked(self.handle_c.clone());
+        let c_elems = f32::from_bytes(&c_bytes);
+        c[..self.c_len].copy_from_slice(&c_elems[..self.c_len]);
+        Ok(())
+    }
+}
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -78,17 +295,6 @@ pub fn gemm(
     }
     if ldc == 0 || ldc < m {
         panic!("ldc must be >= rows of C and non-zero");
-    }
-
-    if tile_config.block_m == 0
-        || tile_config.block_n == 0
-        || tile_config.block_k == 0
-        || tile_config.thread_m == 0
-        || tile_config.thread_n == 0
-        || tile_config.thread_m > tile_config.block_m
-        || tile_config.thread_n > tile_config.block_n
-    {
-        panic!("invalid tile_config: blocks and threads must be non-zero, and thread_* <= block_*");
     }
 
     let excepted = need(a_rows, a_cols, lda);
@@ -166,7 +372,6 @@ fn scal(
     if m == 0 || n == 0 || alpha == 1.0 {
         return Ok(());
     }
-
     let client = device.client();
 
     // scale the logical elements (cols - 1) * ldc + rows, padding is untouched
@@ -180,7 +385,7 @@ fn scal(
     let threads_x = tile_config.block_n / tile_config.thread_n;
 
     unsafe {
-        kernel::launch_unchecked(
+        scal_kernel::launch_unchecked(
             &client,
             CubeCount::Static(grid_x, grid_y, 1),
             CubeDim::new_2d(threads_x, threads_y),
@@ -194,28 +399,28 @@ fn scal(
         );
     }
 
-    #[cube(launch_unchecked)]
-    fn kernel(m: u32, n: u32, ldc: u32, alpha: f32, thread_m: u32, thread_n: u32, x: &mut [f32]) {
-        let thread_row = ABSOLUTE_POS_Y;
-        let thread_col = ABSOLUTE_POS_X;
+    x[..x_len].copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle)));
+    Ok(())
+}
 
-        for local_row in 0..thread_m {
-            let row = thread_row * thread_m + local_row;
-            if row >= m {
-                continue;
-            }
+#[cube(launch_unchecked)]
+fn scal_kernel(m: u32, n: u32, ldc: u32, alpha: f32, thread_m: u32, thread_n: u32, x: &mut [f32]) {
+    let thread_row = ABSOLUTE_POS_Y;
+    let thread_col = ABSOLUTE_POS_X;
 
-            for local_col in 0..thread_n {
-                let col = thread_col * thread_n + local_col;
-                if col < n {
-                    x[(col * ldc + row) as usize] *= alpha;
-                }
+    for local_row in 0..thread_m {
+        let row = thread_row * thread_m + local_row;
+        if row >= m {
+            continue;
+        }
+
+        for local_col in 0..thread_n {
+            let col = thread_col * thread_n + local_col;
+            if col < n {
+                x[(col * ldc + row) as usize] *= alpha;
             }
         }
     }
-    x[..x_len].copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle)));
-
-    Ok(())
 }
 
 #[inline]
@@ -236,10 +441,9 @@ fn gemm_impl(
     tile_config: &TileConfig,
     device: &Device,
 ) -> Result<()> {
-    let client = device.client();
-
     // required slice length for each matrix, as stored (column-major, leading dims ld)
-    // A stored: m x k (NN) or k x m (T);  B stored: k x n (N) or n x k (T)
+    // A stored: m x k (N) or k x m (T)
+    // B stored: k x n (N) or n x k (T)
     let a_len = if trans_a {
         (m - 1) * lda + k
     } else {
@@ -252,6 +456,7 @@ fn gemm_impl(
     };
     let c_len = (n - 1) * ldc + m;
 
+    let client = device.client();
     let handle_a = client.create_from_slice(f32::as_bytes(&a[..a_len]));
     let handle_b = client.create_from_slice(f32::as_bytes(&b[..b_len]));
     let handle_c = client.create_from_slice(f32::as_bytes(&c[..c_len]));
@@ -263,7 +468,7 @@ fn gemm_impl(
     let threads_x = tile_config.block_n / tile_config.thread_n;
 
     unsafe {
-        kernel::launch_unchecked(
+        gemm_kernel::launch_unchecked(
             &client,
             CubeCount::Static(grid_x, grid_y, 1),
             CubeDim::new_2d(threads_x, threads_y),
@@ -287,180 +492,180 @@ fn gemm_impl(
         );
     }
 
-    #[cube(launch_unchecked)]
-    fn kernel(
-        m: u32,
-        n: u32,
-        k: u32,
-        lda: u32,
-        ldb: u32,
-        ldc: u32,
-        alpha: f32,
-        #[comptime] block_m: u32,
-        #[comptime] block_n: u32,
-        #[comptime] block_k: u32,
-        #[comptime] thread_m: u32,
-        #[comptime] thread_n: u32,
-        #[comptime] trans_a: bool,
-        #[comptime] trans_b: bool,
-        a: &[f32],
-        b: &[f32],
-        c: &mut [f32],
-    ) {
-        let threads_x = block_n / thread_n;
-        let threads_y = block_m / thread_m;
-        let num_threads = threads_x * threads_y;
+    c[..c_len].copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle_c)));
+    Ok(())
+}
 
-        let tile_x = UNIT_POS_X;
-        let tile_y = UNIT_POS_Y;
-        let tile_idx = tile_y * threads_x + tile_x;
+#[cube(launch_unchecked)]
+fn gemm_kernel(
+    m: u32,
+    n: u32,
+    k: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    alpha: f32,
+    #[comptime] block_m: u32,
+    #[comptime] block_n: u32,
+    #[comptime] block_k: u32,
+    #[comptime] thread_m: u32,
+    #[comptime] thread_n: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+) {
+    let threads_x = block_n / thread_n;
+    let threads_y = block_m / thread_m;
+    let num_threads = threads_x * threads_y;
 
-        let block_row = CUBE_POS_Y * block_m;
-        let block_col = CUBE_POS_X * block_n;
+    let tile_x = UNIT_POS_X;
+    let tile_y = UNIT_POS_Y;
+    let tile_idx = tile_y * threads_x + tile_x;
 
-        // both shared tiles are k-major: A is [kk][r], B is [kk][col]
-        // rows are padded by 4 floats to avoid bank conflicts on strided writes
-        let a_stride = comptime!(block_m + 4);
-        let b_stride = comptime!(block_n + 4);
-        let mut a_shared = Shared::<[f32]>::new_slice((block_k * a_stride) as usize);
-        let mut b_shared = Shared::<[f32]>::new_slice((block_k * b_stride) as usize);
+    let block_row = CUBE_POS_Y * block_m;
+    let block_col = CUBE_POS_X * block_n;
 
-        let num_k_tiles = k.div_ceil(block_k);
-        let a_tile_len = block_m * block_k;
-        let b_tile_len = block_k * block_n;
+    // both shared tiles are k-major: A is [kk][r], B is [kk][col]
+    // rows are padded by 4 floats to avoid bank conflicts on strided writes
+    let a_stride = comptime!(block_m + 4);
+    let b_stride = comptime!(block_n + 4);
+    let mut a_shared = Shared::<[f32]>::new_slice((block_k * a_stride) as usize);
+    let mut b_shared = Shared::<[f32]>::new_slice((block_k * b_stride) as usize);
 
-        // init the accumulator for this thread's thread_m x thread_n patch of C
-        let mut acc = Array::<f32>::new((thread_m * thread_n) as usize);
-        #[unroll]
-        for i in 0..thread_m * thread_n {
-            acc[i as usize] = f32::new(0.0);
+    let num_k_tiles = k.div_ceil(block_k);
+    let a_tile_len = block_m * block_k;
+    let b_tile_len = block_k * block_n;
+
+    // init the accumulator for this thread's thread_m x thread_n patch of C
+    let mut acc = Array::<f32>::new((thread_m * thread_n) as usize);
+    #[unroll]
+    for i in 0..thread_m * thread_n {
+        acc[i as usize] = f32::new(0.0);
+    }
+    // init the register for this thread's thread_m x thread_n patch of A and B
+    let mut a_register = Array::<f32>::new(thread_m as usize);
+    let mut b_register = Array::<f32>::new(thread_n as usize);
+
+    // loop over k-tiles, loading A and B into shared memory, then computing the outer product
+    for kt in 0..num_k_tiles {
+        let k_start = kt * block_k;
+
+        // A: global -> shared
+        // N: r is contiguous
+        // T: k is contiguous
+        // the fast thread index walks whichever dim is contiguous in global memory
+        {
+            let a_tile = a_shared.as_mut_slice();
+            #[unroll]
+            for l in 0..a_tile_len.div_ceil(num_threads) {
+                let idx = tile_idx + l * num_threads;
+                if idx < a_tile_len {
+                    let r = if trans_a {
+                        idx / block_k
+                    } else {
+                        idx % block_m
+                    };
+                    let kk = if trans_a {
+                        idx % block_k
+                    } else {
+                        idx / block_m
+                    };
+                    let g_r = block_row + r;
+                    let g_k = k_start + kk;
+                    a_tile[(kk * a_stride + r) as usize] = if g_r < m && g_k < k {
+                        let a_idx = if trans_a {
+                            g_k + g_r * lda
+                        } else {
+                            g_r + g_k * lda
+                        };
+                        a[a_idx as usize]
+                    } else {
+                        f32::new(0.0)
+                    };
+                }
+            }
         }
-        // init the register for this thread's thread_m x thread_n patch of A and B
-        let mut a_register = Array::<f32>::new(thread_m as usize);
-        let mut b_register = Array::<f32>::new(thread_n as usize);
 
-        // loop over k-tiles, loading A and B into shared memory, then computing the outer product
-        for kt in 0..num_k_tiles {
-            let k_start = kt * block_k;
-
-            // A: global -> shared
-            // N: r is contiguous
-            // T: k is contiguous
-            // the fast thread index walks whichever dim is contiguous in global memory
-            {
-                let a_tile = a_shared.as_mut_slice();
-                #[unroll]
-                for l in 0..a_tile_len.div_ceil(num_threads) {
-                    let idx = tile_idx + l * num_threads;
-                    if idx < a_tile_len {
-                        let r = if trans_a {
-                            idx / block_k
+        // B: global -> shared
+        // N: k is contiguous
+        // T: cols are contiguous
+        {
+            let b_tile = b_shared.as_mut_slice();
+            #[unroll]
+            for l in 0..b_tile_len.div_ceil(num_threads) {
+                let idx = tile_idx + l * num_threads;
+                if idx < b_tile_len {
+                    let kk = if trans_b {
+                        idx / block_n
+                    } else {
+                        idx % block_k
+                    };
+                    let col = if trans_b {
+                        idx % block_n
+                    } else {
+                        idx / block_k
+                    };
+                    let g_k = k_start + kk;
+                    let g_c = block_col + col;
+                    b_tile[(kk * b_stride + col) as usize] = if g_k < k && g_c < n {
+                        let b_idx = if trans_b {
+                            g_c + g_k * ldb
                         } else {
-                            idx % block_m
+                            g_k + g_c * ldb
                         };
-                        let kk = if trans_a {
-                            idx % block_k
-                        } else {
-                            idx / block_m
-                        };
-                        let g_r = block_row + r;
-                        let g_k = k_start + kk;
-                        a_tile[(kk * a_stride + r) as usize] = if g_r < m && g_k < k {
-                            let a_idx = if trans_a {
-                                g_k + g_r * lda
-                            } else {
-                                g_r + g_k * lda
-                            };
-                            a[a_idx as usize]
-                        } else {
-                            f32::new(0.0)
-                        };
-                    }
+                        b[b_idx as usize]
+                    } else {
+                        f32::new(0.0)
+                    };
                 }
             }
+        }
 
-            // B: global -> shared
-            // N: k is contiguous
-            // T: cols are contiguous
-            {
-                let b_tile = b_shared.as_mut_slice();
+        sync_cube(); // all tiles fully loaded
+
+        // register-blocked outer products, accumulating into this thread's thread_m x thread_n patch
+        {
+            let a_tile = a_shared.as_slice();
+            let b_tile = b_shared.as_slice();
+            #[unroll]
+            for kk in 0..block_k {
                 #[unroll]
-                for l in 0..b_tile_len.div_ceil(num_threads) {
-                    let idx = tile_idx + l * num_threads;
-                    if idx < b_tile_len {
-                        let kk = if trans_b {
-                            idx / block_n
-                        } else {
-                            idx % block_k
-                        };
-                        let col = if trans_b {
-                            idx % block_n
-                        } else {
-                            idx / block_k
-                        };
-                        let g_k = k_start + kk;
-                        let g_c = block_col + col;
-                        b_tile[(kk * b_stride + col) as usize] = if g_k < k && g_c < n {
-                            let b_idx = if trans_b {
-                                g_c + g_k * ldb
-                            } else {
-                                g_k + g_c * ldb
-                            };
-                            b[b_idx as usize]
-                        } else {
-                            f32::new(0.0)
-                        };
-                    }
+                for i in 0..thread_m {
+                    a_register[i as usize] =
+                        a_tile[(kk * a_stride + tile_y * thread_m + i) as usize];
                 }
-            }
-
-            sync_cube(); // all tiles fully loaded
-
-            // register-blocked outer products, accumulating into this thread's thread_m x thread_n patch
-            {
-                let a_tile = a_shared.as_slice();
-                let b_tile = b_shared.as_slice();
                 #[unroll]
-                for kk in 0..block_k {
-                    #[unroll]
-                    for i in 0..thread_m {
-                        a_register[i as usize] =
-                            a_tile[(kk * a_stride + tile_y * thread_m + i) as usize];
-                    }
+                for j in 0..thread_n {
+                    b_register[j as usize] =
+                        b_tile[(kk * b_stride + tile_x * thread_n + j) as usize];
+                }
+                #[unroll]
+                for i in 0..thread_m {
                     #[unroll]
                     for j in 0..thread_n {
-                        b_register[j as usize] =
-                            b_tile[(kk * b_stride + tile_x * thread_n + j) as usize];
-                    }
-                    #[unroll]
-                    for i in 0..thread_m {
-                        #[unroll]
-                        for j in 0..thread_n {
-                            acc[(i * thread_n + j) as usize] +=
-                                a_register[i as usize] * b_register[j as usize];
-                        }
+                        acc[(i * thread_n + j) as usize] +=
+                            a_register[i as usize] * b_register[j as usize];
                     }
                 }
             }
-
-            sync_cube(); // no threads overwrite tiles until everyone is done reading
         }
 
-        // write TM x TN block to C from the accumulator, also mul_add alpha
+        sync_cube(); // no threads overwrite tiles until everyone is done reading
+    }
+
+    // write TM x TN block to C from the accumulator, also mul_add alpha
+    #[unroll]
+    for i in 0..thread_m {
         #[unroll]
-        for i in 0..thread_m {
-            #[unroll]
-            for j in 0..thread_n {
-                let r = block_row + tile_y * thread_m + i;
-                let col = block_col + tile_x * thread_n + j;
-                if r < m && col < n {
-                    let idx = (r + col * ldc) as usize;
-                    c[idx] += alpha * acc[(i * thread_n + j) as usize];
-                }
+        for j in 0..thread_n {
+            let r = block_row + tile_y * thread_m + i;
+            let col = block_col + tile_x * thread_n + j;
+            if r < m && col < n {
+                let idx = (r + col * ldc) as usize;
+                c[idx] += alpha * acc[(i * thread_n + j) as usize];
             }
         }
     }
-    c[..c_len].copy_from_slice(f32::from_bytes(&client.read_one_unchecked(handle_c)));
-
-    Ok(())
 }
