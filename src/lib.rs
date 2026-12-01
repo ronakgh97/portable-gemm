@@ -5,6 +5,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use std::sync::LazyLock;
 
+static WGPU_BACKEND: LazyLock<Device> =
+    LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TileConfig {
     pub block_m: u32,
@@ -27,19 +30,15 @@ impl Default for TileConfig {
 }
 
 impl TileConfig {
-    pub fn auto_tune() -> Self {
+    pub fn autotune() -> Self {
         todo!()
     }
 }
 
-static WGPU_BACKEND: LazyLock<Device> =
-    LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
+// ---
 
-pub struct Gemm {
-    client: Client,
-    handle_a: Handle,
-    handle_b: Handle,
-    handle_c: Handle,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GemmConfig {
     a_len: usize,
     b_len: usize,
     c_len: usize,
@@ -51,10 +50,11 @@ pub struct Gemm {
     ldc: usize,
     trans_a: bool,
     trans_b: bool,
-    tile_config: TileConfig,
 }
 
-impl Gemm {
+impl GemmConfig {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         m: usize,
         n: usize,
@@ -62,19 +62,14 @@ impl Gemm {
         lda: usize,
         ldb: usize,
         ldc: usize,
-        is_trans_a: bool,
-        is_trans_b: bool,
-        tile_config: &TileConfig,
-    ) -> Result<Self> {
-        if m == 0 || n == 0 {
-            panic!("m and n must be non-zero");
-        }
-
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Self {
         // dimensions of A and B as "stored"
-        let a_rows = if is_trans_a { k } else { m };
-        let a_cols = if is_trans_a { m } else { k };
-        let b_rows = if is_trans_b { n } else { k };
-        let b_cols = if is_trans_b { k } else { n };
+        let a_rows = if trans_a { k } else { m };
+        let a_cols = if trans_a { m } else { k };
+        let b_rows = if trans_b { n } else { k };
+        let b_cols = if trans_b { k } else { n };
 
         // required slice length for a column-major rows x cols matrix with leading dim ld
         let need = |rows: usize, cols: usize, ld: usize| {
@@ -85,82 +80,94 @@ impl Gemm {
             }
         };
 
-        if lda == 0 || lda < a_rows {
-            panic!("lda must be >= rows of stored A and non-zero");
-        }
-        if ldb == 0 || ldb < b_rows {
-            panic!("ldb must be >= rows of stored B and non-zero");
-        }
-        if ldc == 0 || ldc < m {
-            panic!("ldc must be >= rows of C and non-zero");
-        }
+        let a_len = need(a_rows, a_cols, lda);
+        let b_len = need(b_rows, b_cols, ldb);
+        let c_len = need(m, n, ldc);
 
-        let excepted_alen = need(a_rows, a_cols, lda);
-        let excepted_blen = need(b_rows, b_cols, ldb);
-        let excepted_clen = need(m, n, ldc);
-
-        let client = WGPU_BACKEND.client();
-
-        let handle_a = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_alen]));
-        let handle_b = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_blen]));
-        let handle_c = client.create_from_slice(&f32::as_bytes(&vec![0.0f32; excepted_clen]));
-
-        Ok(Self {
-            client,
-            handle_a,
-            handle_b,
-            handle_c,
-            a_len: excepted_alen,
-            b_len: excepted_blen,
-            c_len: excepted_clen,
+        Self {
+            a_len,
+            b_len,
+            c_len,
             m,
             n,
             k,
             lda,
             ldb,
             ldc,
-            trans_a: is_trans_a,
-            trans_b: is_trans_b,
-            tile_config: tile_config.clone(),
+            trans_a,
+            trans_b,
+        }
+    }
+}
+
+// ---
+
+pub struct Gemm {
+    client: Client,
+    handle_a: Handle,
+    handle_b: Handle,
+    handle_c: Handle,
+    gemm_config: GemmConfig,
+    tile_config: TileConfig,
+}
+
+impl Gemm {
+    pub fn new(gemm_cfg: &GemmConfig, tile_cfg: &TileConfig) -> Result<Self> {
+        let client = WGPU_BACKEND.client();
+
+        let handle_a = client.create_from_slice(f32::as_bytes(&vec![0.0f32; gemm_cfg.a_len]));
+        let handle_b = client.create_from_slice(f32::as_bytes(&vec![0.0f32; gemm_cfg.b_len]));
+        let handle_c = client.create_from_slice(f32::as_bytes(&vec![0.0f32; gemm_cfg.c_len]));
+
+        Ok(Self {
+            client,
+            handle_a,
+            handle_b,
+            handle_c,
+            gemm_config: *gemm_cfg,
+            tile_config: *tile_cfg,
         })
     }
 
     pub fn upload_a(&mut self, a: &[f32]) -> Result<()> {
-        if a.len() < self.a_len {
+        let excepted = self.gemm_config.a_len;
+        if a.len() < excepted {
             panic!(
                 "matrix A buffer too small, excepted {} but got {}",
-                self.a_len,
+                excepted,
                 a.len()
             );
         }
 
-        let a = a[..self.a_len].to_vec();
+        let a = a[..excepted].to_vec();
         self.client.write(&self.handle_a, Bytes::from_elems(a));
         Ok(())
     }
     pub fn upload_b(&mut self, b: &[f32]) -> Result<()> {
-        if b.len() < self.b_len {
+        let excepted = self.gemm_config.b_len;
+        if b.len() < excepted {
             panic!(
                 "matrix B buffer too small, excepted {} but got {}",
-                self.b_len,
+                excepted,
                 b.len()
             );
         }
 
-        let b = b[..self.b_len].to_vec();
+        let b = b[..excepted].to_vec();
         self.client.write(&self.handle_b, Bytes::from_elems(b));
         Ok(())
     }
     pub fn upload_c(&mut self, c: &[f32]) -> Result<()> {
-        if c.len() < self.c_len {
+        let excepted = self.gemm_config.c_len;
+        if c.len() < excepted {
             panic!(
                 "matrix C buffer too small, excepted {} but got {}",
-                self.c_len,
+                excepted,
                 c.len()
             );
         }
 
-        let c = c[..self.c_len].to_vec();
+        let c = c[..excepted].to_vec();
         self.client.write(&self.handle_c, Bytes::from_elems(c));
         Ok(())
     }
@@ -169,21 +176,30 @@ impl Gemm {
         // required slice length for each matrix, as stored (column-major, leading dims ld)
         // A stored: m x k (N) or k x m (T)
         // B stored: k x n (N) or n x k (T)
-        let a_len = if self.trans_a {
-            (self.m - 1) * self.lda + self.k
+
+        let m = self.gemm_config.m;
+        let n = self.gemm_config.n;
+        let k = self.gemm_config.k;
+
+        let lda = self.gemm_config.lda;
+        let ldb = self.gemm_config.ldb;
+        let ldc = self.gemm_config.ldc;
+
+        let a_len = if self.gemm_config.trans_a {
+            (m - 1) * lda + k
         } else {
-            (self.k - 1) * self.lda + self.m
+            (k - 1) * lda + m
         };
-        let b_len = if self.trans_b {
-            (self.k - 1) * self.ldb + self.n
+        let b_len = if self.gemm_config.trans_b {
+            (k - 1) * ldb + n
         } else {
-            (self.n - 1) * self.ldb + self.k
+            (n - 1) * ldb + k
         };
         // scale the logical elements (cols - 1) * ldc + rows, padding is untouched
-        let c_len = (self.n - 1) * self.ldc + self.m;
+        let c_len = (n - 1) * ldc + m;
 
-        let grid_y = (self.m as u32).div_ceil(self.tile_config.block_m);
-        let grid_x = (self.n as u32).div_ceil(self.tile_config.block_n);
+        let grid_y = (self.gemm_config.m as u32).div_ceil(self.tile_config.block_m);
+        let grid_x = (self.gemm_config.n as u32).div_ceil(self.tile_config.block_n);
 
         let threads_y = self.tile_config.block_m / self.tile_config.thread_m;
         let threads_x = self.tile_config.block_n / self.tile_config.thread_n;
@@ -193,9 +209,9 @@ impl Gemm {
                 &self.client,
                 CubeCount::Static(grid_x, grid_y, 1),
                 CubeDim::new_2d(threads_x, threads_y),
-                self.m as u32,
-                self.n as u32,
-                self.ldc as u32,
+                m as u32,
+                n as u32,
+                ldc as u32,
                 beta,
                 self.tile_config.thread_m,
                 self.tile_config.thread_n,
@@ -203,7 +219,7 @@ impl Gemm {
             );
         }
 
-        if self.k == 0 || alpha == 0.0 {
+        if k == 0 || alpha == 0.0 {
             return Ok(());
         }
 
@@ -212,20 +228,20 @@ impl Gemm {
                 &self.client,
                 CubeCount::Static(grid_x, grid_y, 1),
                 CubeDim::new_2d(threads_x, threads_y),
-                self.m as u32,
-                self.n as u32,
-                self.k as u32,
-                self.lda as u32,
-                self.ldb as u32,
-                self.ldc as u32,
+                m as u32,
+                n as u32,
+                k as u32,
+                lda as u32,
+                ldb as u32,
+                ldc as u32,
                 alpha,
                 self.tile_config.block_m,
                 self.tile_config.block_n,
                 self.tile_config.block_k,
                 self.tile_config.thread_m,
                 self.tile_config.thread_n,
-                self.trans_a,
-                self.trans_b,
+                self.gemm_config.trans_a,
+                self.gemm_config.trans_b,
                 BufferArg::from_raw_parts(self.handle_a.clone(), a_len),
                 BufferArg::from_raw_parts(self.handle_b.clone(), b_len),
                 BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
@@ -234,18 +250,25 @@ impl Gemm {
 
         Ok(())
     }
+
+    pub fn sync(&mut self) -> Result<()> {
+        cubecl::future::block_on(self.client.sync())?;
+        Ok(())
+    }
+
     pub fn download(&self, c: &mut [f32]) -> Result<()> {
-        if c.len() < self.c_len {
+        let excepted = self.gemm_config.c_len;
+        if c.len() < excepted {
             panic!(
                 "matrix C buffer too small, excepted {} but got {}",
-                self.c_len,
+                excepted,
                 c.len()
             );
         }
 
         let c_bytes = self.client.read_one_unchecked(self.handle_c.clone());
         let c_elems = f32::from_bytes(&c_bytes);
-        c[..self.c_len].copy_from_slice(&c_elems[..self.c_len]);
+        c[..excepted].copy_from_slice(&c_elems[..excepted]);
         Ok(())
     }
 }
@@ -372,10 +395,10 @@ fn scal(
     if m == 0 || n == 0 || alpha == 1.0 {
         return Ok(());
     }
-    let client = device.client();
-
     // scale the logical elements (cols - 1) * ldc + rows, padding is untouched
     let x_len = (n - 1) * ldc + m;
+
+    let client = device.client();
     let handle = client.create_from_slice(f32::as_bytes(&x[..x_len]));
 
     let grid_y = (m as u32).div_ceil(tile_config.block_m);

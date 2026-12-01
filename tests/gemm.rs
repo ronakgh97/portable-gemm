@@ -1,24 +1,6 @@
 use portable_gemm::{TileConfig, gemm};
 use rand::{RngExt, rng};
 
-// pub struct Gemm {
-//     client: Client,
-//     handle_a: Handle,
-//     handle_b: Handle,
-//     handle_c: Handle,
-//     a_len: usize, b_len: usize, c_len: usize,
-//     m: usize, n: usize, k: usize,
-//     lda: usize, ldb: usize, ldc: usize,
-//     trans_a: bool, trans_b: bool,
-// }
-//
-// impl Gemm {
-//     pub fn new(m, n, k, lda, ldb, ldc, trans_a, trans_b, tile: &TileConfig) -> Result<Self>;
-//     pub fn upload(&mut self, a: &[f32], b: &[f32], c: &[f32]) -> Result<()>;  // or separate setters
-//     pub fn launch(&self, alpha: f32, beta: f32) -> Result<()>;               // kernel only
-//     pub fn readback(&self, c: &mut [f32]) -> Result<()>;
-// }
-
 #[inline]
 #[allow(unused)]
 #[allow(clippy::too_many_arguments)]
@@ -176,18 +158,18 @@ fn numerical_correctness() {
     let mut test_cases = |ta: bool, tb: bool| {
         let mut c1 = c.clone();
         let mut c2 = c.clone();
-        gemm_checker(M, N, K, 1.0, &a, K, &b, N, 2.0, &mut c1, N, ta, tb);
+        gemm_checker(M, N, K, 1.25, &a, K, &b, N, 2.75, &mut c1, N, ta, tb);
         c.fill(1.0);
         gemm(
             M,
             N,
             K,
-            1.0,
+            1.25,
             &a,
             K,
             &b,
             N,
-            2.0,
+            2.75,
             &mut c2,
             N,
             ta,
