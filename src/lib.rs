@@ -8,6 +8,33 @@ use std::sync::LazyLock;
 static WGPU_BACKEND: LazyLock<Device> =
     LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
 
+pub static DEVICE_INFO: LazyLock<DeviceInfo> = LazyLock::new(|| {
+    let client = WGPU_BACKEND.client();
+    let prop = client.properties_shared();
+    DeviceInfo {
+        name: prop.identity.name.clone(),
+        max_memory: prop
+            .memory
+            .max_memory()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "unavailable".to_string()),
+        max_shared_memory: prop.hardware.max_shared_memory_size,
+        max_units_per_cube: prop.hardware.max_units_per_cube,
+        max_cube_count: prop.hardware.max_cube_count,
+        max_cube_dim: prop.hardware.max_cube_dim,
+    }
+});
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub max_memory: String,
+    pub max_shared_memory: usize,
+    pub max_units_per_cube: u32,
+    pub max_cube_count: (u32, u32, u32),
+    pub max_cube_dim: (u32, u32, u32),
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TileConfig {
     pub block_m: u32,
@@ -79,6 +106,16 @@ impl GemmConfig {
                 (cols - 1) * ld + rows
             }
         };
+
+        if lda == 0 || lda < a_rows {
+            panic!("lda must be >= rows of stored A and non-zero");
+        }
+        if ldb == 0 || ldb < b_rows {
+            panic!("ldb must be >= rows of stored B and non-zero");
+        }
+        if ldc == 0 || ldc < m {
+            panic!("ldc must be >= rows of C and non-zero");
+        }
 
         let a_len = need(a_rows, a_cols, lda);
         let b_len = need(b_rows, b_cols, ldb);
@@ -204,19 +241,21 @@ impl Gemm {
         let threads_y = self.tile_config.block_m / self.tile_config.thread_m;
         let threads_x = self.tile_config.block_n / self.tile_config.thread_n;
 
-        unsafe {
-            scal_kernel::launch_unchecked(
-                &self.client,
-                CubeCount::Static(grid_x, grid_y, 1),
-                CubeDim::new_2d(threads_x, threads_y),
-                m as u32,
-                n as u32,
-                ldc as u32,
-                beta,
-                self.tile_config.thread_m,
-                self.tile_config.thread_n,
-                BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
-            );
+        if beta != 1.0 {
+            unsafe {
+                scal_kernel::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(grid_x, grid_y, 1),
+                    CubeDim::new_2d(threads_x, threads_y),
+                    m as u32,
+                    n as u32,
+                    ldc as u32,
+                    beta,
+                    self.tile_config.thread_m,
+                    self.tile_config.thread_n,
+                    BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
+                );
+            }
         }
 
         if k == 0 || alpha == 0.0 {
