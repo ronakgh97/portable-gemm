@@ -670,8 +670,12 @@ fn gemm_kernel(
     // rows are padded by 4 floats to avoid bank conflicts on strided writes
     let a_stride = comptime!(block_m + 4);
     let b_stride = comptime!(block_n + 4);
-    let mut a_shared = Shared::<[f32]>::new_slice((block_k * a_stride) as usize);
-    let mut b_shared = Shared::<[f32]>::new_slice((block_k * b_stride) as usize);
+
+    // double shared buffer, two copies of each tile, back to back
+    let a_buf_len = comptime!(block_k * a_stride);
+    let b_buf_len = comptime!(block_k * b_stride);
+    let mut a_shared = Shared::<[f32]>::new_slice((2 * a_buf_len) as usize);
+    let mut b_shared = Shared::<[f32]>::new_slice((2 * b_buf_len) as usize);
 
     let num_k_tiles = k.div_ceil(block_k);
     let a_tile_len = block_m * block_k;
@@ -688,97 +692,108 @@ fn gemm_kernel(
     let mut b_register = Array::<f32>::new(thread_n as usize);
 
     // loop over k-tiles, loading A and B into shared memory, then computing the outer product
-    for kt in 0..num_k_tiles {
-        let k_start = kt * block_k;
+    // each tile is loaded into the shared buffer twice, back to back
+    // LOAD tile kt into buffer at kt%2 and COMPUTE tile kt-1 from buffer at (kt-1)%2
+    for kt in 0..num_k_tiles + 1 {
+        let load_buf = kt % 2;
+        let comp_buf = (kt + 1) % 2;
 
-        // A: global -> shared
-        // N: r is contiguous
-        // T: k is contiguous
-        // the fast thread index walks whichever dim is contiguous in global memory
-        {
-            let a_tile = a_shared.as_mut_slice();
-            #[unroll]
-            for l in 0..a_tile_len.div_ceil(num_threads) {
-                let idx = tile_idx + l * num_threads;
-                if idx < a_tile_len {
-                    let r = if trans_a {
-                        idx / block_k
-                    } else {
-                        idx % block_m
-                    };
-                    let kk = if trans_a {
-                        idx % block_k
-                    } else {
-                        idx / block_m
-                    };
-                    let g_r = block_row + r;
-                    let g_k = k_start + kk;
-                    a_tile[(kk * a_stride + r) as usize] = if g_r < m && g_k < k {
-                        let a_idx = if trans_a {
-                            g_k + g_r * lda
+        // skip the last iteration, which is just used to computation
+        if kt < num_k_tiles {
+            let k_start = kt * block_k;
+
+            // A: global -> shared
+            // N: r is contiguous
+            // T: k is contiguous
+            // the fast thread index walks whichever dim is contiguous in global memory
+            {
+                let a_tile = a_shared.as_mut_slice();
+                let a_off = load_buf * a_buf_len;
+                #[unroll]
+                for l in 0..a_tile_len.div_ceil(num_threads) {
+                    let idx = tile_idx + l * num_threads;
+                    if idx < a_tile_len {
+                        let r = if trans_a {
+                            idx / block_k
                         } else {
-                            g_r + g_k * lda
+                            idx % block_m
                         };
-                        a[a_idx as usize]
-                    } else {
-                        f32::new(0.0)
-                    };
+                        let kk = if trans_a {
+                            idx % block_k
+                        } else {
+                            idx / block_m
+                        };
+                        let g_r = block_row + r;
+                        let g_k = k_start + kk;
+                        a_tile[(a_off + kk * a_stride + r) as usize] = if g_r < m && g_k < k {
+                            let a_idx = if trans_a {
+                                g_k + g_r * lda
+                            } else {
+                                g_r + g_k * lda
+                            };
+                            a[a_idx as usize]
+                        } else {
+                            f32::new(0.0)
+                        };
+                    }
+                }
+            }
+
+            // B: global -> shared
+            // N: k is contiguous
+            // T: cols are contiguous
+            {
+                let b_tile = b_shared.as_mut_slice();
+                let b_off = load_buf * b_buf_len;
+                #[unroll]
+                for l in 0..b_tile_len.div_ceil(num_threads) {
+                    let idx = tile_idx + l * num_threads;
+                    if idx < b_tile_len {
+                        let kk = if trans_b {
+                            idx / block_n
+                        } else {
+                            idx % block_k
+                        };
+                        let col = if trans_b {
+                            idx % block_n
+                        } else {
+                            idx / block_k
+                        };
+                        let g_k = k_start + kk;
+                        let g_c = block_col + col;
+                        b_tile[(b_off + kk * b_stride + col) as usize] = if g_k < k && g_c < n {
+                            let b_idx = if trans_b {
+                                g_c + g_k * ldb
+                            } else {
+                                g_k + g_c * ldb
+                            };
+                            b[b_idx as usize]
+                        } else {
+                            f32::new(0.0)
+                        };
+                    }
                 }
             }
         }
 
-        // B: global -> shared
-        // N: k is contiguous
-        // T: cols are contiguous
-        {
-            let b_tile = b_shared.as_mut_slice();
-            #[unroll]
-            for l in 0..b_tile_len.div_ceil(num_threads) {
-                let idx = tile_idx + l * num_threads;
-                if idx < b_tile_len {
-                    let kk = if trans_b {
-                        idx / block_n
-                    } else {
-                        idx % block_k
-                    };
-                    let col = if trans_b {
-                        idx % block_n
-                    } else {
-                        idx / block_k
-                    };
-                    let g_k = k_start + kk;
-                    let g_c = block_col + col;
-                    b_tile[(kk * b_stride + col) as usize] = if g_k < k && g_c < n {
-                        let b_idx = if trans_b {
-                            g_c + g_k * ldb
-                        } else {
-                            g_k + g_c * ldb
-                        };
-                        b[b_idx as usize]
-                    } else {
-                        f32::new(0.0)
-                    };
-                }
-            }
-        }
-
-        sync_cube(); // all tiles fully loaded
-
-        // register-blocked outer products, accumulating into this thread's thread_m x thread_n patch
-        {
+        // COMPUTE tile kt-1 from the other buffer, skip first iteration
+        if kt > 0 {
+            // register-blocked outer products, accumulating into this thread's thread_m x thread_n patch
             let a_tile = a_shared.as_slice();
             let b_tile = b_shared.as_slice();
+            let a_off = comp_buf * a_buf_len;
+            let b_off = comp_buf * b_buf_len;
             #[unroll]
             for kk in 0..block_k {
                 #[unroll]
                 for i in 0..thread_m {
                     a_register[i as usize] =
-                        a_tile[(kk * a_stride + tile_y * thread_m + i) as usize];
+                        a_tile[(a_off + kk * a_stride + tile_y * thread_m + i) as usize];
                 }
                 #[unroll]
                 for j in 0..thread_n {
                     b_register[j as usize] =
-                        b_tile[(kk * b_stride + tile_x * thread_n + j) as usize];
+                        b_tile[(b_off + kk * b_stride + tile_x * thread_n + j) as usize];
                 }
                 #[unroll]
                 for i in 0..thread_m {

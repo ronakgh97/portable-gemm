@@ -40,8 +40,8 @@ fn main() {
     black_box(&c);
 
     let tile_config = portable_gemm::TileConfig {
-        block_m: 64,
-        block_n: 64,
+        block_m: 128,
+        block_n: 128,
         block_k: 16,
         thread_m: 8,
         thread_n: 8,
@@ -77,13 +77,13 @@ fn main() {
     gemm.upload_c(&c).expect("failed to upload C");
 
     for _ in 0..warmup {
-        gemm.launch(1.2345, 2.6789).expect("failed to launch GEMM");
+        gemm.launch(1.2345, 1.0).expect("failed to launch GEMM");
     }
     gemm.sync().expect("failed to sync GEMM");
 
     let start = std::time::Instant::now();
     for _ in 0..runs {
-        gemm.launch(1.2345, 2.6789).expect("failed to launch GEMM");
+        gemm.launch(1.2345, 1.0).expect("failed to launch GEMM");
     }
     gemm.sync().expect("failed to sync GEMM");
     let end = start.elapsed();
