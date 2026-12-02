@@ -14,14 +14,14 @@ keywords = []
 name = "portable_gemm"
 path = "src/lib.rs"
 
-[[bench]]
+[[bin]]
 name = "perf"
 path = "bench/perf.rs"
-harness = false
+
+[profile.release]
+lto = "thin"
 
 [dependencies]
-cubecl = { git = "https://github.com/tracel-ai/cubecl", features = ["wgpu"] }
-anyhow = "1.0.105"
-
-[dev-dependencies]
+cubecl = { git = "https://github.com/tracel-ai/cubecl", features = ["cuda", "vulkan"] }
 rand = "0.10.4"
+anyhow = "1.0.105"

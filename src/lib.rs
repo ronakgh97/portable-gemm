@@ -5,11 +5,14 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use std::sync::LazyLock;
 
-static WGPU_BACKEND: LazyLock<Device> =
-    LazyLock::new(|| Device::wgpu(Default::default()).expect("failed to create wgpu backend"));
+static GPU_BACKEND: LazyLock<Device> = LazyLock::new(|| {
+    Device::cuda(0)
+        .or_else(|_| Device::vulkan(Default::default()))
+        .expect("failed to initialize GPU backend (CUDA or Vulkan)")
+});
 
 pub static DEVICE_INFO: LazyLock<DeviceInfo> = LazyLock::new(|| {
-    let client = WGPU_BACKEND.client();
+    let client = GPU_BACKEND.client();
     let prop = client.properties_shared();
     DeviceInfo {
         name: prop.identity.name.clone(),
@@ -42,18 +45,6 @@ pub struct TileConfig {
     pub block_k: u32,
     pub thread_m: u32,
     pub thread_n: u32,
-}
-
-impl Default for TileConfig {
-    fn default() -> Self {
-        Self {
-            block_m: 128,
-            block_n: 128,
-            block_k: 32,
-            thread_m: 8,
-            thread_n: 8,
-        }
-    }
 }
 
 impl TileConfig {
@@ -150,7 +141,7 @@ pub struct Gemm {
 
 impl Gemm {
     pub fn new(gemm_cfg: &GemmConfig, tile_cfg: &TileConfig) -> Result<Self> {
-        let client = WGPU_BACKEND.client();
+        let client = GPU_BACKEND.client();
 
         let handle_a = client.create_from_slice(f32::as_bytes(&vec![0.0f32; gemm_cfg.a_len]));
         let handle_b = client.create_from_slice(f32::as_bytes(&vec![0.0f32; gemm_cfg.b_len]));
@@ -241,7 +232,21 @@ impl Gemm {
         let threads_y = self.tile_config.block_m / self.tile_config.thread_m;
         let threads_x = self.tile_config.block_n / self.tile_config.thread_n;
 
-        if beta != 1.0 {
+        if beta == 0.0 {
+            unsafe {
+                fill_kernel::launch_unchecked(
+                    &self.client,
+                    CubeCount::Static(grid_x, grid_y, 1),
+                    CubeDim::new_2d(threads_x, threads_y),
+                    m as u32,
+                    n as u32,
+                    ldc as u32,
+                    self.tile_config.thread_m,
+                    self.tile_config.thread_n,
+                    BufferArg::from_raw_parts(self.handle_c.clone(), c_len),
+                );
+            }
+        } else if beta != 1.0 {
             unsafe {
                 scal_kernel::launch_unchecked(
                     &self.client,
@@ -359,69 +364,121 @@ pub fn gemm(
         panic!("ldc must be >= rows of C and non-zero");
     }
 
-    let excepted = need(a_rows, a_cols, lda);
-    if a.len() < excepted {
+    let excepted_a = need(a_rows, a_cols, lda);
+    if a.len() < excepted_a {
         panic!(
             "matrix A buffer too small, excepted {} but got {}",
-            excepted,
+            excepted_a,
             a.len()
         );
     }
-    let excepted = need(b_rows, b_cols, ldb);
-    if b.len() < excepted {
+    let excepted_b = need(b_rows, b_cols, ldb);
+    if b.len() < excepted_b {
         panic!(
             "matrix B buffer too small, excepted {} but got {}",
-            excepted,
+            excepted_b,
             b.len()
         );
     }
-    let excepted = need(m, n, ldc);
-    if c.len() < excepted {
+    let excepted_c = need(m, n, ldc);
+    if c.len() < excepted_c {
         panic!(
             "matrix C buffer too small, excepted {} but got {}",
-            excepted,
+            excepted_c,
             c.len()
         );
     }
 
-    // init wgpu backend
-    let device = WGPU_BACKEND.dynamic_cast();
+    // init gpu backend and create handles for A, B, C
+    let device: Device = GPU_BACKEND.dynamic_cast();
+
+    let a_handle = device
+        .client()
+        .create_from_slice(f32::as_bytes(&a[..excepted_a]));
+    let b_handle = device
+        .client()
+        .create_from_slice(f32::as_bytes(&b[..excepted_b]));
+    let c_handle = device
+        .client()
+        .create_from_slice(f32::as_bytes(&c[..excepted_c]));
+
+    let grid_y = (m as u32).div_ceil(tile_config.block_m);
+    let grid_x = (n as u32).div_ceil(tile_config.block_n);
+
+    let threads_y = tile_config.block_m / tile_config.thread_m;
+    let threads_x = tile_config.block_n / tile_config.thread_n;
 
     // C = beta * C  (beta == 0 overwrites, so NaN/Inf already in C do not leak through)
     if beta == 0.0 {
-        for j in 0..n {
-            c[j * ldc..j * ldc + m].fill(0.0);
+        unsafe {
+            fill_kernel::launch_unchecked(
+                &device.client(),
+                CubeCount::Static(grid_x, grid_y, 1),
+                CubeDim::new_2d(threads_x, threads_y),
+                m as u32,
+                n as u32,
+                ldc as u32,
+                tile_config.thread_m,
+                tile_config.thread_n,
+                BufferArg::from_raw_parts(c_handle.clone(), excepted_c),
+            );
         }
     } else if beta != 1.0 {
-        scal(m, n, beta, c, ldc, tile_config, &device)?;
+        unsafe {
+            scal_kernel::launch_unchecked(
+                &device.client(),
+                CubeCount::Static(grid_x, grid_y, 1),
+                CubeDim::new_2d(threads_x, threads_y),
+                m as u32,
+                n as u32,
+                ldc as u32,
+                beta,
+                tile_config.thread_m,
+                tile_config.thread_n,
+                BufferArg::from_raw_parts(c_handle.clone(), excepted_c),
+            );
+        }
     }
 
-    // nothing to accumulate (k == 0 still applied beta above)
+    // nothing to compute below (k == 0 still applied beta above)
     if k == 0 || alpha == 0.0 {
         return Ok(());
     }
 
-    gemm_impl(
-        m,
-        n,
-        k,
-        alpha,
-        a,
-        lda,
-        b,
-        ldb,
-        c,
-        ldc,
-        is_trans_a,
-        is_trans_b,
-        tile_config,
-        &device,
-    )?;
+    unsafe {
+        gemm_kernel::launch_unchecked(
+            &device.client(),
+            CubeCount::Static(grid_x, grid_y, 1),
+            CubeDim::new_2d(threads_x, threads_y),
+            m as u32,
+            n as u32,
+            k as u32,
+            lda as u32,
+            ldb as u32,
+            ldc as u32,
+            alpha,
+            tile_config.block_m,
+            tile_config.block_n,
+            tile_config.block_k,
+            tile_config.thread_m,
+            tile_config.thread_n,
+            is_trans_a,
+            is_trans_b,
+            BufferArg::from_raw_parts(a_handle.clone(), excepted_a),
+            BufferArg::from_raw_parts(b_handle.clone(), excepted_b),
+            BufferArg::from_raw_parts(c_handle.clone(), excepted_c),
+        );
+    }
+
+    // read back C from the device
+    c[..excepted_c].copy_from_slice(f32::from_bytes(
+        &device.client().read_one_unchecked(c_handle),
+    ));
 
     Ok(())
 }
 
-#[inline]
+#[allow(unused)]
 fn scal(
     m: usize,
     n: usize,
@@ -485,7 +542,27 @@ fn scal_kernel(m: u32, n: u32, ldc: u32, alpha: f32, thread_m: u32, thread_n: u3
     }
 }
 
-#[inline]
+#[cube(launch_unchecked)]
+fn fill_kernel(m: u32, n: u32, ldc: u32, thread_m: u32, thread_n: u32, x: &mut [f32]) {
+    let thread_row = ABSOLUTE_POS_Y;
+    let thread_col = ABSOLUTE_POS_X;
+
+    for local_row in 0..thread_m {
+        let row = thread_row * thread_m + local_row;
+        if row >= m {
+            continue;
+        }
+
+        for local_col in 0..thread_n {
+            let col = thread_col * thread_n + local_col;
+            if col < n {
+                x[(col * ldc + row) as usize] = f32::new(0.0);
+            }
+        }
+    }
+}
+
+#[allow(unused)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_impl(
     m: usize,

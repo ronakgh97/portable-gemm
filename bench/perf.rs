@@ -39,7 +39,14 @@ fn main() {
     black_box(&b);
     black_box(&c);
 
-    let tile_config = portable_gemm::TileConfig::default();
+    let tile_config = portable_gemm::TileConfig {
+        block_m: 64,
+        block_n: 64,
+        block_k: 16,
+        thread_m: 8,
+        thread_n: 8,
+    };
+
     // lda = m, ldb = k, ldc = m
     let gemm_cfg = GemmConfig::new(m, n, k, m, k, m, false, false);
 
@@ -79,9 +86,9 @@ fn main() {
         gemm.launch(1.2345, 2.6789).expect("failed to launch GEMM");
     }
     gemm.sync().expect("failed to sync GEMM");
-    let end = start.elapsed().as_secs_f32();
-    let tflops = 2.0 * m as f32 * n as f32 * k as f32 * runs as f32 / end / 1e12;
+    let end = start.elapsed();
+    let tflops = 2.0 * m as f64 * n as f64 * k as f64 * runs as f64 / end.as_secs_f64() / 1e12;
 
     println!("tflops: {}", tflops);
-    println!("time took: {} seconds", end);
+    println!("time took: {:?}", end);
 }
