@@ -3,7 +3,10 @@ use cubecl::Device;
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 static GPU_BACKEND: LazyLock<Device> = LazyLock::new(|| {
     Device::cuda(0)
@@ -48,8 +51,167 @@ pub struct TileConfig {
 }
 
 impl TileConfig {
-    pub fn autotune() -> Self {
-        todo!()
+    pub fn new(block_m: u32, block_n: u32, block_k: u32, thread_m: u32, thread_n: u32) -> Self {
+        Self {
+            block_m,
+            block_n,
+            block_k,
+            thread_m,
+            thread_n,
+        }
+    }
+
+    pub fn is_valid(&self, m: usize, n: usize) -> bool {
+        let info = &*DEVICE_INFO;
+
+        if !self.block_m.is_multiple_of(self.thread_m)
+            || !self.block_n.is_multiple_of(self.thread_n)
+        {
+            return false;
+        }
+        let tx = self.block_n / self.thread_n;
+        let ty = self.block_m / self.thread_m;
+        let threads = tx * ty;
+        if threads < 32 || threads > info.max_units_per_cube {
+            return false;
+        }
+        if tx > info.max_cube_dim.0 || ty > info.max_cube_dim.1 {
+            return false;
+        }
+
+        // shared memory usage
+        let smem_bytes = 2 * self.block_k * ((self.block_m + 4) + (self.block_n + 4)) * 4;
+        if smem_bytes as usize > info.max_shared_memory {
+            return false;
+        }
+
+        // accumulators per thread
+        if self.thread_m * self.thread_n > 64 {
+            return false;
+        }
+
+        // don't use blocks much bigger than the matrix
+        if self.block_m as usize > m.next_power_of_two().max(32)
+            || self.block_n as usize > n.next_power_of_two().max(32)
+        {
+            return false;
+        }
+
+        true
+    }
+
+    pub fn autotune(gemm_cfg: &GemmConfig, seed: u64) -> Self {
+        // fallback
+        let fallback_cfg = Self {
+            block_m: 128,
+            block_n: 128,
+            block_k: 16,
+            thread_m: 8,
+            thread_n: 8,
+        };
+
+        // few candidates worth trying to find the best ones among
+        fn candidates() -> Vec<TileConfig> {
+            let mut cfgs = Vec::with_capacity(4 * 4 * 4 * 3 * 3);
+            for &block_m in &[16, 32, 64, 128] {
+                for &block_n in &[16, 32, 64, 128] {
+                    for &block_k in &[4, 8, 16, 32] {
+                        for &thread_m in &[2, 4, 8] {
+                            for &thread_n in &[2, 4, 8] {
+                                cfgs.push(TileConfig {
+                                    block_m,
+                                    block_n,
+                                    block_k,
+                                    thread_m,
+                                    thread_n,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            cfgs
+        }
+
+        fn run_bench(
+            g: &GemmConfig,
+            t: &TileConfig,
+            a: &[f32],
+            b: &[f32],
+            c: &mut [f32],
+            cutoff: Option<Duration>,
+        ) -> Option<Duration> {
+            let mut gemm = Gemm::new(g, t).ok()?;
+            gemm.upload_a(a).ok()?;
+            gemm.upload_b(b).ok()?;
+            gemm.upload_c(c).ok()?;
+
+            // warmup (for kernel compile)
+            gemm.launch(1.0, 0.0).ok()?;
+            gemm.sync().ok()?;
+
+            const RUNS: usize = 6;
+            const BATCH: usize = 10;
+
+            let mut times = Vec::with_capacity(RUNS);
+
+            for i in 0..RUNS {
+                let t = std::time::Instant::now();
+                for _ in 0..BATCH {
+                    gemm.launch(1.0, 0.0).ok()?;
+                }
+                gemm.sync().ok()?;
+                times.push(t.elapsed() / BATCH as u32);
+
+                // skip the rest of the runs if
+                // the first run is already too slow
+                if i == 0
+                    && let Some(cut) = cutoff
+                    && times[0] > cut * 2
+                {
+                    return Some(times[0]);
+                }
+            }
+            times.sort();
+            Some(times[RUNS / 2])
+        }
+
+        // search/find best tile config
+        let fill = |buf: &mut [f32], seed: u64| {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            for v in buf {
+                *v = rng.random_range(0.0..1.0);
+            }
+        };
+
+        let mut a = vec![0.0f32; gemm_cfg.a_len];
+        let mut b = vec![0.0f32; gemm_cfg.b_len];
+        let mut c = vec![0.0f32; gemm_cfg.c_len];
+        fill(&mut a, seed.wrapping_sub(1));
+        fill(&mut b, seed.wrapping_add(1));
+
+        let mut best: Option<(Self, Duration)> = None;
+
+        for cfg in candidates()
+            .into_iter()
+            .filter(|c| c.is_valid(gemm_cfg.m, gemm_cfg.n))
+        {
+            let cutoff = best.map(|(_, t)| t);
+            // bad config can panic at compile/launch time; just skip it
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_bench(gemm_cfg, &cfg, &a, &b, &mut c, cutoff)
+            }));
+            if let Ok(Some(t)) = res
+                && best.is_none_or(|(_, bt)| t < bt)
+            {
+                best = Some((cfg, t));
+            }
+        }
+
+        match best {
+            Some((cfg, _)) => cfg,
+            None => fallback_cfg,
+        }
     }
 }
 

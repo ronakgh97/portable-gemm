@@ -153,13 +153,7 @@ fn numerical_correctness() {
         }
     };
 
-    let tile_config = TileConfig {
-        block_m: 64,
-        block_n: 64,
-        block_k: 16,
-        thread_m: 8,
-        thread_n: 8,
-    };
+    let tile_config = TileConfig::new(64, 64, 16, 8, 8);
 
     let mut test_cases = |ta: bool, tb: bool| {
         let mut c1 = c.clone();

@@ -13,10 +13,19 @@ keywords = []
 [lib]
 name = "portable_gemm"
 path = "src/lib.rs"
+test = false
 
-[[bin]]
+[[bench]]
 name = "perf"
 path = "bench/perf.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "autotune"
+path = "bench/autotune.rs"
+harness = false
+test = false
 
 [profile.release]
 lto = "thin"

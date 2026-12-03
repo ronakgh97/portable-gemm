@@ -1,4 +1,4 @@
-use portable_gemm::{Gemm, GemmConfig};
+use portable_gemm::{Gemm, GemmConfig, TileConfig};
 use rand::{RngExt, rng};
 use std::hint::black_box;
 
@@ -39,13 +39,7 @@ fn main() {
     black_box(&b);
     black_box(&c);
 
-    let tile_config = portable_gemm::TileConfig {
-        block_m: 128,
-        block_n: 128,
-        block_k: 16,
-        thread_m: 8,
-        thread_n: 8,
-    };
+    let tile_config = TileConfig::new(64, 64, 16, 8, 8);
 
     // lda = m, ldb = k, ldc = m
     let gemm_cfg = GemmConfig::new(m, n, k, m, k, m, false, false);
@@ -93,15 +87,15 @@ fn main() {
     let total_time_elapsed = total_time.elapsed();
     timings.sort_unstable();
 
-    let min = timings[0].as_secs_f64();
-    let max = timings[runs - 1].as_secs_f64();
+    let first = timings[0].as_secs_f64();
+    let last = timings[runs - 1].as_secs_f64();
     let median = timings[timings.len() / 2].as_secs_f64();
     let mean = timings.iter().map(|d| d.as_secs_f64()).sum::<f64>() / timings.len() as f64;
 
     let tflops = |time: f64| 2.0 * m as f64 * n as f64 * k as f64 / time / 1e12;
 
-    println!("min: {:.2} TFLOPS", tflops(min));
-    println!("max: {:.2} TFLOPS", tflops(max));
+    println!("first: {:.2} TFLOPS", tflops(first));
+    println!("last: {:.2} TFLOPS", tflops(last));
     println!("median: {:.2} TFLOPS", tflops(median));
     println!("mean: {:.2} TFLOPS", tflops(mean));
     println!("std_dev: {:.2} TFLOPS", {
