@@ -5,8 +5,8 @@ edition = "2024"
 authors = ["ronakgh {ronakgh97@gmail.com}"]
 description = "Portable SGEMM implementation for GPUs"
 license = "MIT"
-repository = ""
-readme = ""
+repository = "https://github.com/ronakgh97/portable-gemm"
+readme = "README.md"
 categories = []
 keywords = []
 

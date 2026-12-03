@@ -20,6 +20,10 @@ cube_x: 32
 threads_y_per_cube: 16
 threads_x_per_cube: 16
 
-tflops: 7.685835635484139
-time took: 572.2275ms
+min: 7.78 TFLOPS
+max: 6.35 TFLOPS
+median: 7.66 TFLOPS
+mean: 7.48 TFLOPS
+std_dev: 0.34 TFLOPS
+time took: 1.1761575s
 ```

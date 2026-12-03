@@ -81,14 +81,41 @@ fn main() {
     }
     gemm.sync().expect("failed to sync GEMM");
 
-    let start = std::time::Instant::now();
+    let mut timings = Vec::with_capacity(runs);
+    let total_time = std::time::Instant::now();
     for _ in 0..runs {
+        let start = std::time::Instant::now();
         gemm.launch(1.2345, 1.0).expect("failed to launch GEMM");
+        gemm.sync().expect("failed to sync GEMM");
+        let end = start.elapsed();
+        timings.push(end);
     }
-    gemm.sync().expect("failed to sync GEMM");
-    let end = start.elapsed();
-    let tflops = 2.0 * m as f64 * n as f64 * k as f64 * runs as f64 / end.as_secs_f64() / 1e12;
+    let total_time_elapsed = total_time.elapsed();
+    timings.sort_unstable();
 
-    println!("tflops: {}", tflops);
-    println!("time took: {:?}", end);
+    let min = timings[0].as_secs_f64();
+    let max = timings[runs - 1].as_secs_f64();
+    let median = timings[timings.len() / 2].as_secs_f64();
+    let mean = timings.iter().map(|d| d.as_secs_f64()).sum::<f64>() / timings.len() as f64;
+
+    let tflops = |time: f64| 2.0 * m as f64 * n as f64 * k as f64 / time / 1e12;
+
+    println!("min: {:.2} TFLOPS", tflops(min));
+    println!("max: {:.2} TFLOPS", tflops(max));
+    println!("median: {:.2} TFLOPS", tflops(median));
+    println!("mean: {:.2} TFLOPS", tflops(mean));
+    println!("std_dev: {:.2} TFLOPS", {
+        let throughputs: Vec<f64> = timings.iter().map(|d| tflops(d.as_secs_f64())).collect();
+        let mean_tflops = throughputs.iter().sum::<f64>() / throughputs.len() as f64;
+        let variance = throughputs
+            .iter()
+            .map(|t| {
+                let diff = t - mean_tflops;
+                diff * diff
+            })
+            .sum::<f64>()
+            / throughputs.len() as f64;
+        variance.sqrt()
+    });
+    println!("time took: {:?}", total_time_elapsed);
 }
