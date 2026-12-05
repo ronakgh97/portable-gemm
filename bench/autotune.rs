@@ -80,10 +80,9 @@ fn main() {
             tune_time,
             tuned_gf / default_gf
         );
-        println!(
-            "tuned cfg: b{}x{}x{} t{}x{}",
-            tuned.block_m, tuned.block_n, tuned.block_k, tuned.thread_m, tuned.thread_n
-        );
+        let b = tuned.blocks();
+        let t = tuned.threads();
+        println!("tuned cfg: b{}x{}x{} t{}x{}", b.0, b.1, b.2, t.0, t.1);
         println!();
     }
 }

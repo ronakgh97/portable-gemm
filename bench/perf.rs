@@ -39,13 +39,16 @@ fn main() {
     black_box(&b);
     black_box(&c);
 
-    let tile_config = TileConfig::new(64, 64, 16, 8, 8);
+    let b_mnk = (64, 64, 16);
+    let t_xy = (8, 8);
+    let tile_config = TileConfig::new(b_mnk.0, b_mnk.1, b_mnk.2, t_xy.0, t_xy.1);
 
     // lda = m, ldb = k, ldc = m
     let gemm_cfg = GemmConfig::new(m, n, k, m, k, m, false, false);
 
     let info = &*portable_gemm::DEVICE_INFO;
     println!("target device: {}", info.name);
+    println!("fingerprint: {}", info.fingerprint);
     println!("max memory: {}", info.max_memory);
     println!("max shared memory: {}", info.max_shared_memory);
     println!("max units per cube: {}", info.max_units_per_cube);
@@ -53,16 +56,10 @@ fn main() {
     println!("max cube dim: {:?}", info.max_cube_dim);
     println!();
     println!("M: {}, N: {}, K: {}", m, n, k);
-    println!("cube_y: {}", (m as u32).div_ceil(tile_config.block_m));
-    println!("cube_x: {}", (n as u32).div_ceil(tile_config.block_n));
-    println!(
-        "threads_y_per_cube: {}",
-        tile_config.block_m / tile_config.thread_m,
-    );
-    println!(
-        "threads_x_per_cube: {}",
-        tile_config.block_n / tile_config.thread_n
-    );
+    println!("cube_y: {}", (m as u32).div_ceil(b_mnk.0));
+    println!("cube_x: {}", (n as u32).div_ceil(b_mnk.1));
+    println!("threads_y_per_cube: {}", b_mnk.0 / t_xy.0,);
+    println!("threads_x_per_cube: {}", b_mnk.1 / t_xy.1);
 
     println!();
     let mut gemm = Gemm::new(&gemm_cfg, &tile_config).expect("failed to create GEMM instance");

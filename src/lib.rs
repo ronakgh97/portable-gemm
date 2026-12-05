@@ -19,6 +19,7 @@ pub static DEVICE_INFO: LazyLock<DeviceInfo> = LazyLock::new(|| {
     let prop = client.properties_shared();
     DeviceInfo {
         name: prop.identity.name.clone(),
+        fingerprint: prop.identity.fingerprint.clone(),
         max_memory: prop
             .memory
             .max_memory()
@@ -34,6 +35,7 @@ pub static DEVICE_INFO: LazyLock<DeviceInfo> = LazyLock::new(|| {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub name: String,
+    pub fingerprint: String,
     pub max_memory: String,
     pub max_shared_memory: usize,
     pub max_units_per_cube: u32,
@@ -43,11 +45,11 @@ pub struct DeviceInfo {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TileConfig {
-    pub block_m: u32,
-    pub block_n: u32,
-    pub block_k: u32,
-    pub thread_m: u32,
-    pub thread_n: u32,
+    block_m: u32,
+    block_n: u32,
+    block_k: u32,
+    thread_m: u32,
+    thread_n: u32,
 }
 
 impl TileConfig {
@@ -61,6 +63,15 @@ impl TileConfig {
         }
     }
 
+    pub fn blocks(&self) -> (u32, u32, u32) {
+        (self.block_k, self.block_m, self.block_n)
+    }
+
+    pub fn threads(&self) -> (u32, u32) {
+        (self.thread_m, self.thread_n)
+    }
+
+    #[inline]
     pub fn is_valid(&self, m: usize, n: usize) -> bool {
         let info = &*DEVICE_INFO;
 
@@ -79,14 +90,14 @@ impl TileConfig {
             return false;
         }
 
-        // shared memory usage
+        // shared memory usage (double buffer)
         let smem_bytes = 2 * self.block_k * ((self.block_m + 4) + (self.block_n + 4)) * 4;
         if smem_bytes as usize > info.max_shared_memory {
             return false;
         }
 
-        // accumulators per thread
-        if self.thread_m * self.thread_n > 64 {
+        // accumulators per thread should not super large
+        if self.thread_m * self.thread_n > 128 {
             return false;
         }
 
@@ -133,7 +144,8 @@ impl TileConfig {
             cfgs
         }
 
-        fn run_bench(
+        #[inline]
+        fn bench_cfg(
             g: &GemmConfig,
             t: &TileConfig,
             a: &[f32],
@@ -199,7 +211,7 @@ impl TileConfig {
             let cutoff = best.map(|(_, t)| t);
             // bad config can panic at compile/launch time; just skip it
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_bench(gemm_cfg, &cfg, &a, &b, &mut c, cutoff)
+                bench_cfg(gemm_cfg, &cfg, &a, &b, &mut c, cutoff)
             }));
             if let Ok(Some(t)) = res
                 && best.is_none_or(|(_, bt)| t < bt)
