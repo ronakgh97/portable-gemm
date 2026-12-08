@@ -62,42 +62,42 @@ cargo bench --bench autotune
 target device: NVIDIA GeForce RTX 5060 Laptop GPU
 
 shape cfg: m: 256, n: 256, k: 256
-fixed cfgs GFLOPS: small: 431.85, medium: 468.64, big: 354.70
-tuned cfgs GFLOPS: 760.87, tuning time: 133.06s, speedup over medium: 1.62x
+fixed cfgs GFLOPS: small: 676.50, medium: 576.54, big: 343.80
+tuned cfgs GFLOPS: 726.29, tuning time: 176.05s, speedup over medium: 1.26x
 tuned cfg: b8x16x16 t4x2
 
 shape cfg: m: 1024, n: 1024, k: 1024
-fixed cfgs GFLOPS: small: 4940.15, medium: 4516.26, big: 5037.49
-tuned cfgs GFLOPS: 6791.54, tuning time: 20.18s, speedup over medium: 1.50x
+fixed cfgs GFLOPS: small: 3905.94, medium: 4234.00, big: 5227.56
+tuned cfgs GFLOPS: 6715.08, tuning time: 1.16s, speedup over medium: 1.59x
 tuned cfg: b16x128x32 t4x8
 
 shape cfg: m: 2048, n: 2048, k: 2048
-fixed cfgs GFLOPS: small: 5788.56, medium: 7431.70, big: 7201.49
-tuned cfgs GFLOPS: 7792.03, tuning time: 138.58s, speedup over medium: 1.05x
-tuned cfg: b16x128x64 t8x4
+fixed cfgs GFLOPS: small: 5823.68, medium: 6745.40, big: 6841.03
+tuned cfgs GFLOPS: 8118.65, tuning time: 7.07s, speedup over medium: 1.20x
+tuned cfg: b8x128x64 t8x8
 
 shape cfg: m: 4096, n: 64, k: 4096
-fixed cfgs GFLOPS: small: 4246.56, medium: 3136.39, big: 2255.29
-tuned cfgs GFLOPS: 5121.59, tuning time: 37.20s, speedup over medium: 1.63x
+fixed cfgs GFLOPS: small: 4730.14, medium: 3103.30, big: 2225.14
+tuned cfgs GFLOPS: 5293.28, tuning time: 1.10s, speedup over medium: 1.71x
 tuned cfg: b16x64x32 t4x4
 
 shape cfg: m: 64, n: 4096, k: 4096
-fixed cfgs GFLOPS: small: 4207.45, medium: 3418.47, big: 2178.86
-tuned cfgs GFLOPS: 4995.31, tuning time: 37.63s, speedup over medium: 1.46x
+fixed cfgs GFLOPS: small: 3669.03, medium: 3337.19, big: 2315.35
+tuned cfgs GFLOPS: 5273.78, tuning time: 1.26s, speedup over medium: 1.58x
 tuned cfg: b16x32x64 t4x4
 
 shape cfg: m: 1000, n: 1000, k: 1000
-fixed cfgs GFLOPS: small: 4566.21, medium: 5099.44, big: 4731.49
-tuned cfgs GFLOPS: 5932.96, tuning time: 20.33s, speedup over medium: 1.16x
-tuned cfg: b16x128x32 t4x8
+fixed cfgs GFLOPS: small: 4834.42, medium: 4985.04, big: 4846.14
+tuned cfgs GFLOPS: 6303.18, tuning time: 1.15s, speedup over medium: 1.26x
+tuned cfg: b8x128x32 t4x8
 
 shape cfg: m: 64, n: 16384, k: 576
-fixed cfgs GFLOPS: small: 2123.70, medium: 2963.59, big: 2289.54
-tuned cfgs GFLOPS: 4782.10, tuning time: 24.26s, speedup over medium: 1.61x
-tuned cfg: b16x64x32 t4x8
+fixed cfgs GFLOPS: small: 1816.21, medium: 3241.10, big: 2820.36
+tuned cfgs GFLOPS: 4367.17, tuning time: 862.07ms, speedup over medium: 1.35x
+tuned cfg: b16x64x32 t8x4
 
 shape cfg: m: 16384, n: 64, k: 576
-fixed cfgs GFLOPS: small: 3892.88, medium: 3950.16, big: 2805.29
-tuned cfgs GFLOPS: 4859.05, tuning time: 22.14s, speedup over medium: 1.23x
+fixed cfgs GFLOPS: small: 4026.53, medium: 3871.67, big: 2843.60
+tuned cfgs GFLOPS: 5387.87, tuning time: 746.09ms, speedup over medium: 1.39x
 tuned cfg: b8x128x32 t4x8
 ```

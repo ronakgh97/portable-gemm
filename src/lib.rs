@@ -83,7 +83,8 @@ impl TileConfig {
         let tx = self.block_n / self.thread_n;
         let ty = self.block_m / self.thread_m;
         let threads = tx * ty;
-        if threads < 32 || threads > info.max_units_per_cube {
+        // cube should be a whole number of warps
+        if !threads.is_multiple_of(32) || threads > info.max_units_per_cube {
             return false;
         }
         if tx > info.max_cube_dim.0 || ty > info.max_cube_dim.1 {
@@ -145,47 +146,45 @@ impl TileConfig {
         }
 
         #[inline]
-        fn bench_cfg(
-            g: &GemmConfig,
-            t: &TileConfig,
-            a: &[f32],
-            b: &[f32],
-            c: &mut [f32],
-            cutoff: Option<Duration>,
-        ) -> Option<Duration> {
-            let mut gemm = Gemm::new(g, t).ok()?;
-            gemm.upload_a(a).ok()?;
-            gemm.upload_b(b).ok()?;
-            gemm.upload_c(c).ok()?;
-
-            // warmup (for kernel compile)
+        fn bench_cfg(gemm: &mut Gemm, cutoff: Option<Duration>, r#final: bool) -> Option<Duration> {
+            // warmup (also compiles the kernel for this config)
             gemm.launch(1.0, 0.0).ok()?;
             gemm.sync().ok()?;
 
-            const RUNS: usize = 6;
-            const BATCH: usize = 10;
-
-            let mut times = Vec::with_capacity(RUNS);
-
-            for i in 0..RUNS {
+            let (runs, batch) = if r#final {
+                // calibrate one launch, then size a batch to about 5 ms
                 let t = std::time::Instant::now();
-                for _ in 0..BATCH {
+                gemm.launch(1.0, 0.0).ok()?;
+                gemm.sync().ok()?;
+                let single = t.elapsed().as_nanos().max(1);
+                let batch = (Duration::from_millis(5).as_nanos() / single).clamp(1, 20) as usize;
+                (5usize, batch)
+            } else {
+                // two small batches are enough to rank configs
+                (2usize, 2usize)
+            };
+
+            let mut times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let t = std::time::Instant::now();
+                for _ in 0..batch {
                     gemm.launch(1.0, 0.0).ok()?;
                 }
                 gemm.sync().ok()?;
-                times.push(t.elapsed() / BATCH as u32);
+                let avg = t.elapsed() / batch as u32;
+                times.push(avg);
 
-                // skip the rest of the runs if
-                // the first run is already too slow
-                if i == 0
-                    && let Some(cut) = cutoff
-                    && times[0] > cut * 2
+                // stop as soon as this config cannot beat the current best
+                if let Some(cut) = cutoff
+                    && avg > cut
                 {
-                    return Some(times[0]);
+                    return Some(avg);
                 }
             }
             times.sort();
-            Some(times[RUNS / 2])
+            // screening keeps the optimistic (min) time so one noisy batch does
+            // not drop a good config and the final pass uses the median
+            Some(if r#final { times[runs / 2] } else { times[0] })
         }
 
         // search/find best tile config
@@ -198,32 +197,83 @@ impl TileConfig {
 
         let mut a = vec![0.0f32; gemm_cfg.a_len];
         let mut b = vec![0.0f32; gemm_cfg.b_len];
-        let mut c = vec![0.0f32; gemm_cfg.c_len];
         fill(&mut a, seed.wrapping_sub(1));
         fill(&mut b, seed.wrapping_add(1));
 
-        let mut best: Option<(Self, Duration)> = None;
+        // few known-good configs first, so the cutoff prunes the rest early
+        fn priority(c: &TileConfig) -> Option<usize> {
+            const SEEDS: [(u32, u32, u32, u32, u32); 3] =
+                [(64, 64, 16, 8, 8), (128, 128, 16, 8, 8), (64, 64, 8, 8, 8)];
+            SEEDS
+                .iter()
+                .position(|s| (c.block_m, c.block_n, c.block_k, c.thread_m, c.thread_n) == *s)
+        }
 
-        for cfg in candidates()
+        // create candidate configs and sort by priority (known-good first)
+        let k_pow2 = gemm_cfg.k.max(1).next_power_of_two();
+        let mut valid: Vec<TileConfig> = candidates()
             .into_iter()
-            .filter(|c| c.is_valid(gemm_cfg.m, gemm_cfg.n))
-        {
-            let cutoff = best.map(|(_, t)| t);
-            // bad config can panic at compile/launch time; just skip it
+            .filter(|c| c.is_valid(gemm_cfg.m, gemm_cfg.n) && c.block_k as usize <= k_pow2)
+            .collect();
+        valid.sort_by_key(priority);
+        if valid.is_empty() {
+            return fallback_cfg;
+        }
+
+        // one set of device buffers shared by every candidate
+        let mut gemm = match Gemm::new(gemm_cfg, &valid[0]) {
+            Ok(g) => g,
+            Err(_) => return fallback_cfg,
+        };
+        if gemm.upload_a(&a).is_err() || gemm.upload_b(&b).is_err() {
+            return fallback_cfg;
+        }
+
+        // stage 1: cheap screening of every candidate
+        let mut screened: Vec<(TileConfig, Duration)> = Vec::new();
+        let mut best: Option<Duration> = None;
+        for cfg in valid {
+            gemm.set_tile_cfg(cfg);
+            let cutoff = best.map(|t| t.mul_f64(1.1));
+            // bad config can panic at compile/launch time get skipped it
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                bench_cfg(gemm_cfg, &cfg, &a, &b, &mut c, cutoff)
+                bench_cfg(&mut gemm, cutoff, false)
+            }));
+            if let Ok(Some(t)) = res {
+                screened.push((cfg, t));
+                if best.is_none_or(|bt| t < bt) {
+                    best = Some(t);
+                }
+            }
+        }
+        screened.sort_by_key(|(_, t)| *t);
+
+        // stage 2: re-benchmark the closest contenders with better statistics
+        let threshold = best.map(|t| t.mul_f64(1.125));
+        let finalists: Vec<TileConfig> = screened
+            .iter()
+            .filter(|(_, t)| threshold.is_none_or(|th| *t <= th))
+            .take(12)
+            .map(|(c, _)| *c)
+            .collect();
+
+        let mut winner: Option<(Self, Duration)> = None;
+        for cfg in finalists {
+            gemm.set_tile_cfg(cfg);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bench_cfg(&mut gemm, None, true)
             }));
             if let Ok(Some(t)) = res
-                && best.is_none_or(|(_, bt)| t < bt)
+                && winner.is_none_or(|(_, wt)| t < wt)
             {
-                best = Some((cfg, t));
+                winner = Some((cfg, t));
             }
         }
 
-        match best {
-            Some((cfg, _)) => cfg,
-            None => fallback_cfg,
-        }
+        winner
+            .map(|(cfg, _)| cfg)
+            .or_else(|| screened.first().map(|(cfg, _)| *cfg))
+            .unwrap_or(fallback_cfg)
     }
 }
 
@@ -329,6 +379,14 @@ impl Gemm {
             gemm_config: *gemm_cfg,
             tile_config: *tile_cfg,
         })
+    }
+
+    pub fn set_tile_cfg(&mut self, cfg: TileConfig) {
+        self.tile_config = cfg;
+    }
+
+    pub fn set_gemm_cfg(&mut self, cfg: GemmConfig) {
+        self.gemm_config = cfg;
     }
 
     pub fn upload_a(&mut self, a: &[f32]) -> Result<()> {
